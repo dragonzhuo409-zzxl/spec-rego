@@ -1,0 +1,83 @@
+// L021-not: negation. Undefined and `false` are true under `not`, every other defined value is not, and
+// bindings made while trying the inner expression never leak out.
+
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { rego } from '../src/index.js';
+
+const run = (query, extra = {}) => rego({ query, ...extra });
+const row = (text) => `[{"expressions":[{"text":${JSON.stringify(text)},"value":true}]}]`;
+
+function fails(query, code, message, extra = {}) {
+  assert.throws(() => rego({ query, ...extra }), (err) => {
+    assert.deepEqual([err.name, err.code, err.message], ['RegoError', code, message]);
+    return true;
+  });
+}
+
+test('undefined and false hold, every other value does not', () => {
+  assert.equal(run('not false'), row('not false'));
+  assert.equal(run('not input.missing', { input: '{}' }), row('not input.missing'));
+  assert.equal(run('not 1 == 2'), row('not 1 == 2'));
+  assert.equal(run('not true = false'), row('not true = false'));
+  for (const query of ['not true', 'not 0', 'not ""', 'not null', 'not []', 'not 1 == 1', 'not true = true']) {
+    assert.equal(run(query), '[]', query);
+  }
+});
+
+test('a call, a membership and a rule are negated by their answer', () => {
+  assert.equal(run('x := 1; not x in [2, 3]'),
+    '[{"bindings":{"x":1},"expressions":[{"text":"x := 1","value":true},{"text":"not x in [2, 3]","value":true}]}]');
+  assert.equal(run('not "foo" in ["fox"]'), row('not "foo" in ["fox"]'));
+  const modules = ['package t\np if { not q }\nq := false\nr if { not s }\ns := 1 if { false }'];
+  assert.equal(run('data.t = x', { modules }),
+    '[{"bindings":{"x":{"p":true,"q":false,"r":true}},"expressions":[{"text":"data.t = x","value":true}]}]');
+});
+
+test('bindings do not leak, and the bound variable is the one read', () => {
+  assert.equal(run('y := "v0"; not data.q[y]', { data: '{"q":{"v1":true}}' }),
+    '[{"bindings":{"y":"v0"},"expressions":[{"text":"y := \\"v0\\"","value":true},{"text":"not data.q[y]","value":true}]}]');
+  assert.equal(run('y := "v1"; not data.q[y]', { data: '{"q":{"v1":true}}' }), '[]');
+  assert.equal(run('not { y := 2; y == 3 }'), row('not { y := 2; y == 3 }'));
+});
+
+test('a variable a later literal binds is read after it', () => {
+  const modules = ['package t\np := a if { not a = f(1); a = f(2) }\nf(x) := x'];
+  assert.equal(run('data.t.p = x', { modules }),
+    '[{"bindings":{"x":2},"expressions":[{"text":"data.t.p = x","value":true}]}]');
+  fails('not x == 1', 'rego_unsafe_var_error', 'var x is unsafe');
+  fails('not { x == 1 }', 'rego_unsafe_var_error', 'var x is unsafe');
+  fails('x := 1; not y := x', 'rego_compile_error', 'cannot assign vars inside negated expression');
+});
+
+test('the explicit body enumerates, and grouping negates the whole', () => {
+  assert.equal(run('not { some x in [1, 2]; x == 3 }'), row('not { some x in [1, 2]; x == 3 }'));
+  assert.equal(run('not { some x in [1, 2]; x == 2 }'), '[]');
+  assert.equal(run('not { input.a; input.b }', { input: '{"a":true}' }), row('not { input.a; input.b }'));
+  assert.equal(run('not (input.a or input.b)', { input: '{}' }), row('not (input.a or input.b)'));
+  assert.equal(run('not (input.a or input.b)', { input: '{"b":true}' }), '[]');
+  assert.equal(run('a := 2; not { a := 1; a == 3 }; a == 2'),
+    '[{"bindings":{"a":2},"expressions":[{"text":"a := 2","value":true},'
+    + '{"text":"not { a := 1; a == 3 }","value":true},{"text":"a == 2","value":true}]}]');
+});
+
+test('a builtin error inside is undefined, strict makes it the answer', () => {
+  assert.equal(run('not 1 / 0 == 1'), row('not 1 / 0 == 1'));
+  fails('not 1 / 0 == 1', 'eval_builtin_error', 'div: divide by zero', { strict: true });
+});
+
+test('a conflict inside passes through, and `with` applies inside', () => {
+  const modules = ['package t\np if { not q }\nq := 1\nq := 2'];
+  fails('data.t.p = x', 'eval_conflict_error',
+    'rule data.t.q produced conflicting values:\n  1 at module-0.rego:3\n  2 at module-0.rego:4', { modules });
+  assert.equal(run('not input.x with input as {"x": false}'), row('not input.x with input as {"x": false}'));
+  assert.equal(run('not input.x with input as {"x": true}'), '[]');
+});
+
+test('not.foo is a ref, and a set or object term is a term', () => {
+  const modules = ['package t\np if { not.foo == 1 }\nnot.foo := 1'];
+  assert.equal(run('data.t.p = x', { modules }),
+    '[{"bindings":{"x":true},"expressions":[{"text":"data.t.p = x","value":true}]}]');
+  assert.equal(run('not {1, 2}'), '[]');
+  assert.equal(run('not {"a": 1}'), '[]');
+});
