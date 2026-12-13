@@ -1,18 +1,21 @@
-// L054-types: is_array, is_boolean, is_null, is_number, is_object, is_set, is_string, type_name. Its row is in
-// DESIGN.md "Leaves". The seed's stub: everything it registers throws this leaf's not-implemented RegoError; the
-// leaf's pull request replaces it whole.
+// L054-types: is_array, is_boolean, is_null, is_number, is_object, is_set, is_string, type_name.
+// One classifier for all eight: core/value.js typeName checks null first, then boolean, string,
+// RegoNumber, array, RegoObject and RegoSet, so arrays and sets are never objects and a JS
+// NaN/Infinity (never a RegoNumber) is never a number. Undefined arguments never reach a
+// builtin fn: the evaluator leaves the call undefined, which is OPA's propagation.
 
-import { notImplemented } from '../core/errors.js';
 import { defineBuiltin } from '../core/registry.js';
+import { typeName } from '../core/value.js';
 
-const LEAF = 'L054-types';
-const stub = () => notImplemented(LEAF);
+const getRegoType = (value) => typeName(value);
 
-defineBuiltin('is_array', { fn: stub });
-defineBuiltin('is_boolean', { fn: stub });
-defineBuiltin('is_null', { fn: stub });
-defineBuiltin('is_number', { fn: stub });
-defineBuiltin('is_object', { fn: stub });
-defineBuiltin('is_set', { fn: stub });
-defineBuiltin('is_string', { fn: stub });
-defineBuiltin('type_name', { fn: stub });
+const isType = (name) => ({ fn: ([value]) => getRegoType(value) === name });
+
+defineBuiltin('is_array', isType('array'));
+defineBuiltin('is_boolean', isType('boolean'));
+defineBuiltin('is_null', isType('null'));
+defineBuiltin('is_number', isType('number'));
+defineBuiltin('is_object', isType('object'));
+defineBuiltin('is_set', isType('set'));
+defineBuiltin('is_string', isType('string'));
+defineBuiltin('type_name', { fn: ([value]) => getRegoType(value) });
