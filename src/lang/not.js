@@ -126,7 +126,9 @@ function parseBody(p, close) {
 }
 
 // `not { … }`: the explicit body, or null when the braces are a set or an object term after all (`not {1, 2}`,
-// `not {"a": 1}`), which the caller then reads as the expression it is.
+// `not {"a": 1}`), which the caller then reads as the expression it is. The body is a scope of its own, so a
+// `:=` in it shadows an outer local of the same name (`a = 2; not { a := 1; a == 3 }; a == 2`): `group` is
+// the mark the declarations stage reads for that, as it does for a grouped operand.
 function parseBraced(p, start, negated = true) {
   const mark = p.mark();
   try {
@@ -134,7 +136,7 @@ function parseBraced(p, start, negated = true) {
     const body = parseBody(p, '}');
     return {
       kind: 'And', text: p.text(start), left: body, right: [],
-      explicitLeft: true, explicitRight: true, negated, with: [],
+      explicitLeft: true, explicitRight: true, explicitBody: true, group: true, negated, with: [],
     };
   } catch (err) {
     if (err?.code !== CODES.parse) throw err;

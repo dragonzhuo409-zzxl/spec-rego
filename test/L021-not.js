@@ -62,8 +62,13 @@ test('the explicit body enumerates, and grouping negates the whole', () => {
 });
 
 test('a builtin error inside is undefined, strict makes it the answer', () => {
-  assert.equal(run('not 1 / 0 == 1'), row('not 1 / 0 == 1'));
+  // In a query the erroring term is taken out of the negation and evaluated around it, so the
+  // query is undefined; in a rule `==` reads as unification and the negation holds.
+  assert.equal(run('not 1 / 0 == 1'), '[]');
   fails('not 1 / 0 == 1', 'eval_builtin_error', 'div: divide by zero', { strict: true });
+  const modules = ['package t\nimport future.keywords.not\np if { not 1 / 0 == 1 }'];
+  assert.equal(run('data.t.p = x', { modules }),
+    '[{"bindings":{"x":true},"expressions":[{"text":"data.t.p = x","value":true}]}]');
 });
 
 test('a conflict inside passes through, and `with` applies inside', () => {
@@ -74,10 +79,9 @@ test('a conflict inside passes through, and `with` applies inside', () => {
   assert.equal(run('not input.x with input as {"x": true}'), '[]');
 });
 
-test('a wildcard the negation binds itself is safe, one it only reads is not', () => {
-  assert.equal(run('not input.xs[_] == 2', { input: '{"xs":[1,3]}' }), row('not input.xs[_] == 2'));
-  assert.equal(run('not input.xs[_] == 2', { input: '{"xs":[1,2]}' }), '[]');
-  assert.equal(run('not count([1], _)'), '[]');
+test('a wildcard in a plain negation is unsafe', () => {
+  fails('not input.xs[_] == 2', 'rego_unsafe_var_error', 'var _ is unsafe', { input: '{"xs":[1,3]}' });
+  fails('not count([1], _)', 'rego_unsafe_var_error', 'var _ is unsafe');
   fails('x := 1; not x == _', 'rego_unsafe_var_error', 'var _ is unsafe');
   fails('not count(_, 1)', 'rego_unsafe_var_error', 'var _ is unsafe');
   fails('not {x := 1; x == _}', 'rego_unsafe_var_error', 'var _ is unsafe');
@@ -118,13 +122,13 @@ test('a builtin error in an explicit body ends only its branch', () => {
     { strict: true });
 });
 
-test('a negation in an `every` reads a later binding, and membership binds', () => {
+test('a negation in an `every` reads a later binding, and membership does not bind', () => {
   assert.equal(run('every v in [1, 2] {not v == x; x = 3}'),
     row('every v in [1, 2] {not v == x; x = 3}'));
   fails('every v in [1] {not v == x}', 'rego_unsafe_var_error', 'var x is unsafe');
   fails('every v in [1] {v > x}', 'rego_unsafe_var_error', 'var x is unsafe');
-  assert.equal(run('x in [1, 2]'), '[]');
-  assert.equal(run('not x == 3; x in ys; ys = [1]'), '[]');
+  fails('x in [1, 2]', 'rego_unsafe_var_error', 'var x is unsafe');
+  fails('not x == 3; x in ys; ys = [1]', 'rego_unsafe_var_error', 'var x is unsafe');
   fails('x in [x]', 'rego_unsafe_var_error', 'var x is unsafe');
 });
 
