@@ -15,6 +15,7 @@
 
 import { catalogueEntry } from './catalogue.js';
 import { InternalError } from './errors.js';
+import { inOrRef, lexDot } from './keyword-refs.js';
 
 const SYNTAX_TABLES = ['term', 'comprehension', 'literal', 'infix', 'logic'];
 const HOOKS = ['extent', 'merge', 'with-function'];
@@ -52,8 +53,15 @@ export function defineSyntax(table, key, parse) {
   define(table, key, parse);
 }
 
-/** The parse function under `key` in `table`, or undefined. */
-export const syntaxOf = (table, key) => read(table, key);
+const infixIn = (p, left, token) => inOrRef(read('infix', 'in'), p, left, token);
+
+/**
+ * The parse function under `key` in `table`, or undefined. The infix `in` always has one: core's, which reads an
+ * `in` with a dot behind it as a name and hands every other to the function registered for it (keyword-refs.js).
+ */
+export const syntaxOf = (table, key) => (table === 'infix' && key === 'in' ? infixIn : read(table, key));
+
+define('lexeme', '.', lexDot);
 
 /** Registers the evaluator of AST nodes of `kind`. */
 export const defineNode = (kind, evaluate) => define('node', kind, evaluate);
