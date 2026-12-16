@@ -1,243 +1,234 @@
-// The one reordering negation needs before the safety leaf lands (DESIGN.md "Compile stages"): a negated
-// expression is evaluated once the variables it reads are bound, so `not a = f(1); a = f(2)` reads the
-// negation after the unification that binds `a`, as OPA's safety stage orders the body. Only a negated
-// literal moves, only past literals of its own body, and only when every variable it still needs is bound
-// by a later literal of that body and no literal it passes declares one of them (`:=`, `some`): a reference
-// before a declaration is the outer variable, and moving past the declaration would change which it reads.
-// A variable nothing later binds stays where it is, and the unsafe check refuses it as before.
+// The one reordering negation needs before the safety leaf lands (DESIGN.md "Compile stages"): a literal is
+// evaluated once the variables it reads are bound, so `not a = f(1); a = f(2)` reads the negation after the
+// unification that binds `a`, as OPA's safety stage orders the body. The chain is followed: in
+// `not x == 1; x = y; y = 2` the negation needs `x`, `x = y` binds `x` only once `y` is bound, and `y = 2`
+// binds `y`, so the segment is emitted `y = 2; x = y; not x == 1`. Only a literal whose reads a later
+// literal of its own body binds moves, only within that segment, and never past a declaration (`:=`,
+// `some`) of a variable it needs: a reference before a declaration is the outer variable, and moving past
+// the declaration would change which it reads. A variable nothing later binds stays where it is, and the
+// unsafe check refuses it as before. The same move serves a plain literal in the same fix
+// (`x == 1; x = 2`), which is the chain a negation's segment may itself contain.
 
-import { catalogueEntry } from '../../core/catalogue.js';
 import { CODES, regoError } from '../../core/errors.js';
+import {
+  bindersOf, builtinName, declaredOf, eqAnalysis, foldReads, innerBinders, isWildcard, minus, namesIn,
+  patternNames, termBinders, termReads, union,
+} from './binders.js';
 
-const ROOTS = new Set(['data', 'input']);
 const COMPREHENSIONS = new Set(['ArrayCompr', 'SetCompr', 'ObjectCompr']);
 
-// The variable names under `node`, a call's function name and a `with` target aside (neither is a variable
-// read), and a comprehension's own declared locals aside (they are bound inside it, not read from outside).
-function namesIn(node, out = new Set()) {
-  if (Array.isArray(node)) {
-    for (const item of node) namesIn(item, out);
-    return out;
+/** The names in scope around `literal` that it mentions: what a negation beside it may capture. */
+export function outerNamesOf(literal) {
+  if (literal.kind === 'And' || literal.kind === 'Or') {
+    const sides = [...literal.left, ...literal.right];
+    return union(...sides.map(outerNamesOf), namesIn((literal.with ?? []).map((m) => m.value)));
   }
-  if (node === null || typeof node !== 'object') return out;
-  if (COMPREHENSIONS.has(node.kind)) {
-    const declared = new Set([...declaredIn(node.body), ...bindersOfBody(node.body)]);
-    for (const name of namesIn([node.term, node.key, node.value, node.body])) {
-      if (!declared.has(name)) out.add(name);
-    }
-    return out;
+  if (literal.kind === 'Every') {
+    const pattern = union(patternNames(literal.key), patternNames(literal.value));
+    return union(namesIn(literal.domain), new Set(requiredInBody(literal.body, pattern, new Set())));
   }
-  if (node.kind === 'Var') {
-    if (!ROOTS.has(node.name) && !node.name.startsWith('_$')) out.add(node.name);
-    return out;
-  }
-  for (const [field, value] of Object.entries(node)) {
-    if (field === 'fn' || field === 'target') continue;
-    namesIn(value, out);
-  }
-  return out;
-}
-
-// The names a pattern term binds: itself, an array's items, an object's values.
-function patternNames(term, out = new Set()) {
-  if (term?.kind === 'Var') out.add(term.name);
-  else if (term?.kind === 'ArrayTerm') for (const item of term.items) patternNames(item, out);
-  else if (term?.kind === 'ObjectTerm') for (const [, value] of term.entries) patternNames(value, out);
-  return out;
-}
-
-// The names the literals of `body` declare with `:=` or `some`, at that body's own level.
-function declaredIn(body) {
-  const out = new Set();
-  for (const literal of body ?? []) {
-    if (literal.kind === 'Some') for (const v of literal.vars) out.add(v.name);
-    else if (isAssign(literal)) patternNames(literal.term.args[0], out);
-    else if (literal.kind === 'SomeIn') {
-      patternNames(literal.key, out);
-      patternNames(literal.value, out);
-    }
-  }
-  return out;
-}
-
-const isCall = (literal, name) => literal.kind === 'Expr' && literal.term.kind === 'Call'
-  && literal.term.target?.kind === 'builtin' && literal.term.target.name === name;
-const isAssign = (literal) => isCall(literal, 'assign');
-
-// The variables a ref's segments bind as it iterates (`input.xs[i]` binds `i`), under `node`.
-function refNames(node, out = new Set()) {
-  if (Array.isArray(node)) {
-    for (const item of node) refNames(item, out);
-    return out;
-  }
-  if (node === null || typeof node !== 'object' || COMPREHENSIONS.has(node.kind)) return out;
-  if (node.kind === 'Ref') {
-    for (const seg of node.path) {
-      if (seg.kind === 'Var' && !seg.name.startsWith('_$')) out.add(seg.name);
-      else refNames(seg, out);
-    }
-    refNames(node.head, out);
-    return out;
-  }
-  for (const [field, value] of Object.entries(node)) {
-    if (field !== 'fn' && field !== 'target') refNames(value, out);
-  }
-  return out;
-}
-
-// The variables one literal binds for the literals after it, a negated literal and an `every` binding none.
-function bindersOf(literal) {
-  if (literal.negated) return new Set();
   if (literal.kind === 'SomeIn') {
-    const out = patternNames(literal.key);
-    return patternNames(literal.value, out);
+    return union(namesIn(literal.domain), patternNames(literal.key), patternNames(literal.value));
+  }
+  if (literal.kind === 'Some') return new Set(literal.vars.map((v) => v.name));
+  return namesIn([literal.term, ...(literal.with ?? []).map((m) => m.value)]);
+}
+
+/** The outer names for the `at`-th literal of `body`: the inherited ones and its siblings'. */
+export function bodyOuter(body, at, outer) {
+  const out = new Set(outer);
+  body.forEach((literal, i) => {
+    if (i !== at) for (const name of outerNamesOf(literal)) out.add(name);
+  });
+  return out;
+}
+
+/** What a negated literal needs bound around it, given `bound` and the `outer` names it may capture. */
+export function neededFor(literal, bound, outer = new Set()) {
+  const withReads = foldReads((literal.with ?? []).map((m) => m.value), bound);
+  if (literal.kind === 'Expr') {
+    const read = termReads(literal.term, bound);
+    const needed = [...namesIn([literal.term, ...(literal.with ?? []).map((m) => m.value)])]
+      .filter((name) => !bound.has(name) && (!isWildcard(name) || read.has(name) || withReads.has(name)));
+    return needed;
+  }
+  const rightBound = literal.kind === 'And' && !literal.explicitLeft
+    ? union(bound, safeBindersBody(literal.left, bound)) : bound;
+  const required = [...requiredInBody(literal.left, bound, outer),
+    ...requiredInBody(literal.right, rightBound, outer), ...withReads];
+  const declared = declaredOf(literal);
+  for (const name of innerBinders(literal)) {
+    if (outer.has(name) && !declared.has(name) && !bound.has(name)) required.push(name);
+  }
+  return [...new Set(required)];
+}
+
+/** The variables `literal` reads that `bound` does not bind: what must bind before it may run. */
+export function literalReads(literal, bound, outer = new Set()) {
+  if (literal.negated) return new Set(neededFor(literal, bound, outer));
+  const withReads = foldReads((literal.with ?? []).map((m) => m.value), bound);
+  if (literal.kind === 'Expr') return union(termReads(literal.term, bound), withReads);
+  if (literal.kind === 'SomeIn') return union(termReads(literal.domain, bound), withReads);
+  if (literal.kind === 'Every') {
+    const pattern = union(patternNames(literal.key), patternNames(literal.value));
+    const inner = requiredInBody(literal.body, union(bound, pattern), outer);
+    return union(termReads(literal.domain, bound), minus(new Set(inner), bound), withReads);
+  }
+  if (literal.kind === 'And' || literal.kind === 'Or') {
+    const rightBound = literal.kind === 'And' && !literal.explicitLeft
+      ? union(bound, safeBindersBody(literal.left, bound)) : bound;
+    return union(new Set(requiredInBody(literal.left, bound, outer)),
+      new Set(requiredInBody(literal.right, rightBound, outer)), withReads);
+  }
+  return withReads;
+}
+
+/** The variables `literal` binds once its reads are bound, given `bound` before it. */
+export function safeBinders(literal, bound) {
+  if (literal.negated || literalReads(literal, bound).size > 0) return new Set();
+  if (literal.kind === 'SomeIn') return bindersOf(literal);
+  if (literal.kind === 'And' && !literal.explicitLeft) {
+    const left = safeBindersBody(literal.left, bound);
+    return union(left, safeBindersBody(literal.right, union(bound, left)));
   }
   if (literal.kind !== 'Expr') return new Set();
   const { term } = literal;
-  const out = refNames(term);
-  if (term.kind !== 'Call') return out;
-  const name = term.target?.kind === 'builtin' ? term.target.name : null;
-  if (name === 'eq') for (const arg of term.args) patternNames(arg, out);
-  else if (name === 'assign') patternNames(term.args[0], out);
-  else if (name === 'internal.member_2') patternNames(term.args[0], out);
-  else if (name === 'internal.member_3') {
-    patternNames(term.args[0], out);
-    patternNames(term.args[1], out);
-  } else if (name !== null && term.args.length === (catalogueEntry(name)?.arity ?? -1) + 1) {
-    patternNames(term.args[term.args.length - 1], out);
+  if (builtinName(term) === 'eq') return eqAnalysis(term.args[0], term.args[1], bound).binds;
+  return termBinders(term);
+}
+
+export function safeBindersBody(body, bound) {
+  const have = new Set(bound);
+  const out = new Set();
+  for (const literal of body ?? []) {
+    for (const name of safeBinders(literal, have)) {
+      out.add(name);
+      have.add(name);
+    }
   }
   return out;
 }
 
-function bindersOfBody(body) {
-  const out = new Set();
-  for (const literal of body) for (const name of bindersOf(literal)) out.add(name);
-  return out;
-}
-
-// The variables `body` reads that neither `bound` nor an earlier literal of the body binds, in reading
-// order: what a negation of the body needs bound around it. A negated literal inside binds none of its
-// own, and an `or`'s sides bind nothing for each other.
-function requiredInBody(body, bound) {
+/**
+ * The variables `body` reads before anything in it binds them, in reading order, given `bound` around it
+ * and the `outer` names a negation in it may capture.
+ */
+export function requiredInBody(body, bound, outer = new Set()) {
   const produced = new Set(bound);
   const required = [];
-  const need = (names) => {
-    for (const name of names) if (!produced.has(name) && !required.includes(name)) required.push(name);
-  };
-  for (const literal of body) {
-    if (literal.negated && literal.kind === 'Expr') need(namesIn(literal.term));
-    else if (literal.kind === 'And' || literal.kind === 'Or') {
-      need(requiredInBody(literal.left, produced));
-      const rightBound = literal.kind === 'And' && !literal.explicitLeft
-        ? new Set([...produced, ...bindersOfBody(literal.left)]) : produced;
-      need(requiredInBody(literal.right, rightBound));
-    } else if (literal.kind === 'Every') {
-      need([...namesIn(literal.domain)].filter((name) => !refNames(literal.domain).has(name)));
-      const inner = new Set([...produced, ...refNames(literal.domain)]);
-      patternNames(literal.key, inner);
-      patternNames(literal.value, inner);
-      need(requiredInBody(literal.body, inner));
-    } else if (literal.kind === 'SomeIn') {
-      need([...namesIn(literal.domain)].filter((name) => !refNames(literal.domain).has(name)));
-    } else if (literal.kind === 'Expr') {
-      const binds = bindersOf(literal);
-      need([...namesIn([literal.term, ...(literal.with ?? []).map((m) => m.value)])]
-        .filter((name) => !binds.has(name)));
+  (body ?? []).forEach((literal, at) => {
+    for (const name of literalReads(literal, produced, bodyOuter(body, at, outer))) {
+      if (!required.includes(name)) required.push(name);
     }
-    for (const name of bindersOf(literal)) produced.add(name);
-  }
+    for (const name of safeBinders(literal, produced)) produced.add(name);
+  });
   return required;
 }
 
-// What a negated literal needs bound around it: every variable of a negated expression, and whatever an
-// explicit body or grouping reads that it does not bind itself.
-function neededFor(literal, bound) {
-  if (literal.kind === 'Expr') return [...namesIn(literal.term)].filter((name) => !bound.has(name));
-  return requiredInBody([literal], bound);
-}
-
-// Whether `literal` may be passed by a negation that needs `needed`: it declares none of them. Another
-// negation may be passed freely, binding nothing itself; it moves in its turn when its variables bind.
-function passable(literal, needed) {
-  const declared = declaredIn([literal]);
-  for (const name of needed) if (declared.has(name)) return false;
-  return true;
-}
-
-// The place in `body` a negated literal at `at` belongs: just after the first later literal by which every
-// variable it needs and does not yet have is bound, or `at` when there is no such place.
-function placeFor(body, at, bound) {
+// The segment starting at `at` reordered so the literal there runs once its reads are bound, or null when
+// no later literal of the body binds them. The dependency closure of its reads decides the segment: a
+// literal that may bind a needed variable is in, and its own reads are needed too, until every needed
+// variable is bound already, by the literal itself, or by a literal of the segment. The segment is then
+// emitted in dependency order, literals that stay unsafe left after the moved one, where they were.
+function reorderedSegment(body, at, bound, outer) {
   const literal = body[at];
-  const needed = neededFor(literal, bound);
-  if (needed.length === 0) return at;
-  const have = new Set(bound);
-  for (let i = at + 1; i < body.length; i += 1) {
-    if (!passable(body[i], needed)) return at;
-    for (const name of bindersOf(body[i])) have.add(name);
-    if (needed.every((name) => have.has(name))) return i;
+  const reads = literalReads(literal, bound, bodyOuter(body, at, outer));
+  if (reads.size === 0) return null;
+  const pending = new Set(reads);
+  const chain = new Set();
+  for (let grew = true; grew;) {
+    grew = false;
+    for (let i = at + 1; i < body.length; i += 1) {
+      if (chain.has(i) || ![...bindersOf(body[i])].some((name) => pending.has(name))) continue;
+      chain.add(i);
+      grew = true;
+      for (const name of literalReads(body[i], bound, bodyOuter(body, i, outer))) pending.add(name);
+    }
   }
-  return at;
+  const provided = new Set([...bound, ...bindersOf(literal)]);
+  for (const i of chain) for (const name of bindersOf(body[i])) provided.add(name);
+  if (chain.size === 0 || ![...pending].every((name) => provided.has(name))) return null;
+  const place = Math.max(...chain);
+  const segment = body.slice(at + 1, place + 1).map((inner, i) => [at + 1 + i, inner]);
+  if (segment.some(([, inner]) => [...declaredOf(inner)].some((name) => pending.has(name)))) return null;
+  const have = new Set(bound);
+  const emitted = [];
+  let placed = false;
+  while (segment.length > 0 || !placed) {
+    const ready = segment.findIndex(([i, inner]) => literalReads(inner, have, bodyOuter(body, i, outer)).size === 0);
+    if (ready !== -1) {
+      const [, inner] = segment.splice(ready, 1)[0];
+      emitted.push(inner);
+      for (const name of safeBinders(inner, have)) have.add(name);
+    } else if (!placed && literalReads(literal, have, bodyOuter(body, at, outer)).size === 0) {
+      emitted.push(literal);
+      placed = true;
+      for (const name of safeBinders(literal, have)) have.add(name);
+    } else break;
+  }
+  if (!placed) return null;
+  return { place, segment: [...emitted, ...segment.map(([, inner]) => inner)] };
 }
 
 // The bodies nested in `node` (an `every`'s, an `and`/`or` operand's, a comprehension's), each visited
-// with the variables bound around it.
-function nested(node, bound, visit) {
+// with the variables bound around it and the outer names a negation in it may capture.
+function nested(node, bound, outer, visit) {
   if (Array.isArray(node)) {
-    for (const item of node) nested(item, bound, visit);
+    for (const item of node) nested(item, bound, outer, visit);
     return;
   }
   if (node === null || typeof node !== 'object') return;
   if (node.kind === 'Every') {
-    const inner = new Set(bound);
-    patternNames(node.key, inner);
-    patternNames(node.value, inner);
-    visit(node.body, inner);
-    nested(node.domain, bound, visit);
+    const inner = new Set([...bound, ...patternNames(node.key), ...patternNames(node.value)]);
+    visit(node.body, inner, new Set([...outer, ...namesIn(node.domain)]));
+    nested(node.domain, bound, outer, visit);
     return;
   }
   if (COMPREHENSIONS.has(node.kind)) {
-    visit(node.body, bound);
-    nested([node.term, node.key, node.value], bound, visit);
+    visit(node.body, bound, new Set([...outer, ...namesIn([node.term, node.key, node.value])]));
+    nested([node.term, node.key, node.value], bound, outer, visit);
     return;
   }
   if (node.kind === 'And' || node.kind === 'Or') {
-    visit(node.left, bound);
+    const sideOuter = (side) => new Set([...outer, ...side.flatMap((inner) => [...outerNamesOf(inner)])]);
+    visit(node.left, bound, sideOuter(node.right));
     const rightBound = node.kind === 'And' && !node.explicitLeft
-      ? new Set([...bound, ...bindersOfBody(node.left)]) : bound;
-    visit(node.right, rightBound);
-    nested(node.with ?? [], bound, visit);
+      ? new Set([...bound, ...safeBindersBody(node.left, bound)]) : bound;
+    visit(node.right, rightBound, sideOuter(node.left));
+    nested(node.with ?? [], bound, outer, visit);
     return;
   }
   for (const [field, value] of Object.entries(node)) {
-    if (field !== 'fn' && field !== 'target') nested(value, bound, visit);
+    if (field !== 'fn' && field !== 'target') nested(value, bound, outer, visit);
   }
 }
 
-// One body, its negated literals moved to where their variables are bound, left to right. A literal that
+// One body, each literal moved after the literals that bind what it reads, left to right. A literal that
 // is not moved binds what it binds for the rest; a moved one is met again at its new place, bound by then.
-function reorderBody(body, initial) {
+function reorderBody(body, initial, outer = new Set()) {
   const bound = new Set(initial);
   let at = 0;
-  while (at < body.length) {
-    const literal = body[at];
-    if (literal.negated) {
-      const place = placeFor(body, at, bound);
-      if (place !== at) {
-        body.splice(at, 1);
-        body.splice(place, 0, literal);
-        continue;
-      }
+  for (let guard = 0; at < body.length && guard <= body.length * body.length + body.length; guard += 1) {
+    const moved = reorderedSegment(body, at, bound, outer);
+    if (moved !== null) {
+      body.splice(at, moved.place - at + 1, ...moved.segment);
+      continue;
     }
-    nested(literal, bound, reorderBody);
-    for (const name of bindersOf(literal)) bound.add(name);
+    nested(body[at], bound, bodyOuter(body, at, outer), reorderBody);
+    for (const name of safeBinders(body[at], bound)) bound.add(name);
     at += 1;
   }
 }
 
-function reorderRule(rule) {
+function ruleScope(rule) {
   const initial = new Set();
   for (const arg of rule.args ?? []) patternNames(arg, initial);
-  reorderBody(rule.body, initial);
+  return { initial, outer: namesIn([rule.ref, rule.key, rule.value]) };
+}
+
+function reorderRule(rule) {
+  const { initial, outer } = ruleScope(rule);
+  reorderBody(rule.body, initial, outer);
   if (rule.else) reorderRule(rule.else);
 }
 
@@ -247,29 +238,33 @@ export function reorderProgram(program) {
   reorderBody(program.query, new Set());
 }
 
-// One body checked for a negation of an explicit body or grouping whose variables nothing binds: the
-// compile's own unsafe check reads a negated expression only, so `not { x == 1 }` is refused here, in
-// OPA's words, once the reordering above has had its chance to bind `x` from a later literal.
-function checkBody(body, initial) {
+// One body checked for a negation whose variables nothing binds: the compile's own unsafe check reads a
+// negated expression at the body's own level only, so `not { x == 1 }` and a wildcard nothing binds
+// inside an explicit body are refused here, in OPA's words, once the reordering above has had its chance
+// to bind them from a later literal.
+function checkBody(body, initial, outer = new Set()) {
   const bound = new Set(initial);
-  for (const literal of body) {
-    if (literal.negated && literal.kind !== 'Expr') {
-      const needed = neededFor(literal, bound);
-      if (needed.length > 0) throw regoError(CODES.unsafeVar, `var ${needed[0]} is unsafe`);
+  body.forEach((literal, at) => {
+    const here = bodyOuter(body, at, outer);
+    if (literal.negated) {
+      const needed = neededFor(literal, bound, here);
+      if (needed.length > 0) {
+        const name = isWildcard(needed[0]) ? '_' : needed[0];
+        throw regoError(CODES.unsafeVar, `var ${name} is unsafe`);
+      }
     }
-    nested(literal, bound, checkBody);
-    for (const name of bindersOf(literal)) bound.add(name);
-  }
+    nested(literal, bound, here, checkBody);
+    for (const name of safeBinders(literal, bound)) bound.add(name);
+  });
 }
 
 function checkRule(rule) {
-  const initial = new Set();
-  for (const arg of rule.args ?? []) patternNames(arg, initial);
-  checkBody(rule.body, initial);
+  const { initial, outer } = ruleScope(rule);
+  checkBody(rule.body, initial, outer);
   if (rule.else) checkRule(rule.else);
 }
 
-/** Every explicit negated body and grouping of the program, checked as above. */
+/** Every negation of the program, checked as above. */
 export function checkNegatedBodies(program) {
   for (const mod of program.modules) for (const rule of mod.rules) checkRule(rule);
   checkBody(program.query, new Set());

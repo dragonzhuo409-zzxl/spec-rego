@@ -74,6 +74,60 @@ test('a conflict inside passes through, and `with` applies inside', () => {
   assert.equal(run('not input.x with input as {"x": true}'), '[]');
 });
 
+test('a wildcard the negation binds itself is safe, one it only reads is not', () => {
+  assert.equal(run('not input.xs[_] == 2', { input: '{"xs":[1,3]}' }), row('not input.xs[_] == 2'));
+  assert.equal(run('not input.xs[_] == 2', { input: '{"xs":[1,2]}' }), '[]');
+  assert.equal(run('not count([1], _)'), '[]');
+  fails('x := 1; not x == _', 'rego_unsafe_var_error', 'var _ is unsafe');
+  fails('not count(_, 1)', 'rego_unsafe_var_error', 'var _ is unsafe');
+  fails('not {x := 1; x == _}', 'rego_unsafe_var_error', 'var _ is unsafe');
+});
+
+test('a `with` value and a captured variable are bound around the negation', () => {
+  assert.equal(run('not input.x with input as y; y = {"x": false}'),
+    '[{"bindings":{"y":{"x":false}},"expressions":[{"text":"y = {\\"x\\": false}","value":true},'
+    + '{"text":"not input.x with input as y","value":true}]}]');
+  assert.equal(run('not {x = 1}; x = 3'),
+    '[{"bindings":{"x":3},"expressions":[{"text":"x = 3","value":true},{"text":"not {x = 1}","value":true}]}]');
+  assert.equal(run('not (x = 1 or x = 2); x = 3'),
+    '[{"bindings":{"x":3},"expressions":[{"text":"x = 3","value":true},'
+    + '{"text":"not (x = 1 or x = 2)","value":true}]}]');
+  assert.equal(run('not {x = 1}'), '[]');
+});
+
+test('a chain of unifications binds the negation in dependency order', () => {
+  assert.equal(run('not x == 1; x = y; y = 2'),
+    '[{"bindings":{"x":2,"y":2},"expressions":[{"text":"y = 2","value":true},'
+    + '{"text":"x = y","value":true},{"text":"not x == 1","value":true}]}]');
+  assert.equal(run('not x == 1; x = y; y = 1'), '[]');
+});
+
+test('a grouping or explicit body stands as an operand inside a negation', () => {
+  assert.equal(run('not {(input.a or input.b); input.c}', { input: '{}' }),
+    row('not {(input.a or input.b); input.c}'));
+  assert.equal(run('not ((input.a or input.b) and input.c)', { input: '{}' }),
+    row('not ((input.a or input.b) and input.c)'));
+  assert.equal(run('not ({input.a; input.b} or input.c)', { input: '{}' }),
+    row('not ({input.a; input.b} or input.c)'));
+  assert.equal(run('not {{1} == {1}}'), '[]');
+});
+
+test('a builtin error in an explicit body ends only its branch', () => {
+  assert.equal(run('not {some x in [0, 1]; y := 1 / x; y == 1}'), '[]');
+  fails('not {some x in [0, 1]; y := 1 / x; y == 1}', 'eval_builtin_error', 'div: divide by zero',
+    { strict: true });
+});
+
+test('a negation in an `every` reads a later binding, and membership binds', () => {
+  assert.equal(run('every v in [1, 2] {not v == x; x = 3}'),
+    row('every v in [1, 2] {not v == x; x = 3}'));
+  fails('every v in [1] {not v == x}', 'rego_unsafe_var_error', 'var x is unsafe');
+  fails('every v in [1] {v > x}', 'rego_unsafe_var_error', 'var x is unsafe');
+  assert.equal(run('x in [1, 2]'), '[]');
+  assert.equal(run('not x == 3; x in ys; ys = [1]'), '[]');
+  fails('x in [x]', 'rego_unsafe_var_error', 'var x is unsafe');
+});
+
 test('not.foo is a ref, and a set or object term is a term', () => {
   const modules = ['package t\np if { not.foo == 1 }\nnot.foo := 1'];
   assert.equal(run('data.t.p = x', { modules }),
