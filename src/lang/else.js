@@ -17,11 +17,10 @@
 // over to the next, exactly as a refused head value hands over to the chain.
 //
 // Complete rules are the complete leaf's, and it reads one `else` branch, only when the rule's
-// own body does not hold. So a complete rule with a chain is folded, once the compile stages have
-// judged the program as written, into a rule with no body whose head term is a call this leaf
-// answers: that call gives the whole chain's values, head branch included, in order, and the
-// complete leaf keeps the caching, the demands on other rules, the default behind an undefined
-// chain and the conflict error across definitions. A function with a chain is likewise taken
+// own body does not hold. So a complete rule set with a chain is settled ahead of it
+// (core/settle-ahead.js): the whole chain's values, head branch included, in order, the default
+// behind an undefined chain, and a conflict across definitions naming the branch each value
+// came from. A function with a chain is likewise taken
 // over at its call, so that a head branch giving nothing for any reason (a builtin's failure
 // included) reaches its chain; the agreement of its definitions, its default and the conflict
 // error naming each value's branch are core/rule-values.js's singleValue, fed the chain's
@@ -36,6 +35,7 @@ import { defineRule } from '../core/registry.js';
 import { argumentValues, matchAll, singleValue } from '../core/rule-values.js';
 import { nodeAt } from '../core/rule-tree.js';
 import { refPathText } from '../core/text.js';
+import { settleAhead } from '../core/settle-ahead.js';
 
 const isBuiltinError = (err) => err instanceof RegoError
   && (err.code === CODES.evalType || err.code === CODES.evalBuiltin);
@@ -164,63 +164,82 @@ function* functionCall(call, ruleSet, env) {
   }
 }
 
-// A folded complete rule's head term (below): the chain's values under a fresh environment, as
-// a rule body starts, whatever environment the complete leaf read the term under.
-function* foldedCall(call, env) {
-  for (const [value] of entries(call.elseChain, Env.of(env.ctx))) yield [value, env];
-}
-
 intercept('node', 'Call', (call, env, next) => {
-  if (call.elseChain !== undefined) return foldedCall(call, env);
   if (call.target?.kind !== 'function') return next();
   const ruleSet = nodeAt(env.ctx.program.tree, call.target.path)?.rules;
   return ruleSet?.rules.some((rule) => rule.else) ? functionCall(call, ruleSet, env) : next();
 });
 
-// The line an `else` branch starts at, which the parser leaves off it: its text, found in its
-// module's text after the rule before it, counted from that rule's own line. A value a branch
-// gives can then be named where it came from.
-function locate(module, text, cursor) {
-  if (typeof module.text !== 'string' || !text) return null;
-  const at = module.text.indexOf(text, cursor);
-  return at < 0 ? null : { at, line: module.text.slice(0, at).split('\n').length };
+// A complete rule set with a chain, settled ahead of the complete leaf: each definition's
+// [value, branch] pairs, so a conflict names the branch a value came from, at its own line.
+// With `once` (every definition agreeing on one ground value) the first pair alone is read.
+settleAhead(
+  (set) => set?.kind === 'complete' && set.rules.some((rule) => rule.else),
+  (set, ctx) => singleValue(
+    set,
+    ctx,
+    `rule ${refPathText(set.path)} produced conflicting values`,
+    function* pairsOf(rule, once) {
+      for (const pair of definitionEntries(rule, Env.of(ctx))) {
+        yield pair;
+        if (once) return;
+      }
+    },
+  ),
+);
+
+// The line an `else` branch starts at, which the parser leaves off it. A branch's text alone
+// cannot tell it from the same text in a comment or an earlier chain, so the module's comments
+// are blanked first (their places kept) and the rules are then walked in source order, each
+// text found past the one before it. The module's text may start at its package, so lines in
+// it are shifted by what the first rule's own line says. A value a branch gives can then be
+// named where it came from.
+function blankComments(text) {
+  const chars = [...text];
+  let quote = null;
+  for (let i = 0; i < chars.length; i++) {
+    const ch = chars[i];
+    if (quote !== null) {
+      if (ch === '\\' && quote === '"') i++;
+      else if (ch === quote) quote = null;
+    } else if (ch === '"' || ch === '`') quote = ch;
+    else if (ch === '#') {
+      while (i < chars.length && chars[i] !== '\n') chars[i++] = ' ';
+      i--;
+    }
+  }
+  return chars.join('');
 }
 
-// Folds a complete rule with a chain into the call above, its branches kept aside whole. The
-// rule keeps its ref, its place and its line, so the tree, the cache and a conflict across
-// definitions read it as they read any complete rule.
-function fold(rule) {
-  const chain = { else: { ...rule } };
-  rule.body = [];
-  rule.value = {
-    kind: 'Call',
-    text: rule.text,
-    fn: { kind: 'Ref', text: '', head: { kind: 'Var', name: '__else_chain__', text: '' }, path: [] },
-    args: [],
-    target: null,
-    infix: null,
-    elseChain: chain,
+function placeBranches(module) {
+  if (typeof module.text !== 'string' || module.rules.length === 0) return;
+  if (!module.rules.some((rule) => rule.else)) return;
+  const text = blankComments(module.text);
+  const lineAt = (at) => text.slice(0, at).split('\n').length;
+  const find = (needle, from, line) => {
+    for (let at = text.indexOf(needle ?? '', from); needle && at >= 0; at = text.indexOf(needle, at + 1)) {
+      if (line === undefined || lineAt(at) === line) return at;
+    }
+    return -1;
   };
-  rule.assign = true;
-  rule.else = null;
+  const [first] = module.rules;
+  const anchor = find(first.text, 0);
+  const shift = anchor >= 0 && Number.isInteger(first.line) ? first.line - lineAt(anchor) : 0;
+  let cursor = 0;
+  for (const rule of module.rules) {
+    const head = find(rule.text, cursor, Number.isInteger(rule.line) ? rule.line - shift : undefined);
+    if (head >= 0) cursor = head + rule.text.length;
+    for (let branch = rule.else; branch !== null && branch !== undefined; branch = branch.else) {
+      const at = find(branch.text, cursor);
+      if (at < 0) break;
+      branch.line = lineAt(at) + shift;
+      cursor = at + branch.text.length;
+    }
+  }
 }
 
 afterStages((program) => {
-  for (const module of program.modules) {
-    let cursor = 0;
-    for (const rule of module.rules) {
-      const head = locate(module, rule.text, cursor);
-      if (head !== null) cursor = head.at + rule.text.length;
-      const offset = head === null || !Number.isInteger(rule.line) ? 0 : rule.line - head.line;
-      for (let branch = rule.else; branch !== null && branch !== undefined; branch = branch.else) {
-        const at = locate(module, branch.text, cursor);
-        if (at === null) continue;
-        branch.line = at.line + offset;
-        cursor = at.at + branch.text.length;
-      }
-      if (rule.kind === 'complete' && rule.else) fold(rule);
-    }
-  }
+  for (const module of program.modules) placeBranches(module);
 });
 
 defineRule('else', { values, entries });

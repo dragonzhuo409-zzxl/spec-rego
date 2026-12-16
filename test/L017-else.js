@@ -110,3 +110,14 @@ test('a function conflict names the branch that gave each value, at its own line
         + '  2 at module-0.rego:3\n  3 at module-0.rego:4',
   );
 });
+
+test('an else line is its own, past equal texts and comments naming one', () => {
+  const text = '\n# lead\npackage test\n\np := 0 if { false }\nelse := 1\n\n'
+    + 'q := 7 if { false }\n# else := 1\nelse := 1\n\nq := 2 if { false }\nelse := 3\n';
+  assert.throws(
+    () => run([text], 'data.test.q'),
+    (err) => err.code === 'eval_conflict_error'
+      && err.message === 'rule data.test.q produced conflicting values:\n'
+        + '  1 at module-0.rego:10\n  3 at module-0.rego:13',
+  );
+});
