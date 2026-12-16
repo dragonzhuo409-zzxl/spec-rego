@@ -23,16 +23,17 @@
 // complete leaf keeps the caching, the demands on other rules, the default behind an undefined
 // chain and the conflict error across definitions. A function with a chain is likewise taken
 // over at its call, so that a head branch giving nothing for any reason (a builtin's failure
-// included) reaches its chain; the agreement of its definitions and its default stay
-// core/definitions.js's. A function reached any other way still gets its chain through `values`.
+// included) reaches its chain; the agreement of its definitions, its default and the conflict
+// error naming each value's branch are core/rule-values.js's singleValue, fed the chain's
+// [value, branch] pairs. A function reached any other way still gets its chain through `values`.
 
 import { afterStages } from '../core/compile.js';
-import { agreedValue, anyValue, defaultValue, headValues } from '../core/definitions.js';
+import { anyValue, headValues } from '../core/definitions.js';
 import { Env } from '../core/env.js';
 import { CODES, RegoError, regoError } from '../core/errors.js';
 import { intercept, match } from '../core/eval.js';
 import { defineRule } from '../core/registry.js';
-import { argumentValues, matchAll } from '../core/rule-values.js';
+import { argumentValues, matchAll, singleValue } from '../core/rule-values.js';
 import { nodeAt } from '../core/rule-tree.js';
 import { refPathText } from '../core/text.js';
 
@@ -45,6 +46,24 @@ function setAside(ctx, err) {
   if (!isBuiltinError(err)) throw err;
   ctx.builtinErrors.push(err);
   if (ctx.strict) throw err;
+}
+
+// The items of `items` in order, a builtin's failure among them ending the run there, set
+// aside above, as the branch it ended giving nothing more; every other error, and whatever
+// the consumer does with an item, passes through untouched.
+function* guarded(ctx, items) {
+  const it = items[Symbol.iterator]();
+  for (;;) {
+    let step;
+    try {
+      step = it.next();
+    } catch (err) {
+      setAside(ctx, err);
+      return;
+    }
+    if (step.done) return;
+    yield step.value;
+  }
 }
 
 // The environments a branch starts from. A function's branch shares the rule's arguments, so a
@@ -65,20 +84,12 @@ function startsOf(branch, env, args) {
 // one. Lazily: a consumer that stops early leaves the rest of the branch, and the chain, unread.
 function* branchFrom(branch, start, accepts) {
   let given = false;
-  const values = headValues(branch, start)[Symbol.iterator]();
-  for (;;) {
-    let step;
-    try {
-      step = values.next();
-    } catch (err) {
-      setAside(start.ctx, err);
-      return given;
-    }
-    if (step.done) return given;
-    if (!accepts(step.value)) continue;
+  for (const value of guarded(start.ctx, headValues(branch, start))) {
+    if (!accepts(value)) continue;
     given = true;
-    yield [step.value, branch];
+    yield [value, branch];
   }
+  return given;
 }
 
 function* branchEntries(branch, env, args, accepts) {
@@ -104,20 +115,16 @@ export function* values(rule, env, args = null, accepts = anyValue) {
 // The values of a whole definition, its head branch first: `entries` of a rule whose chain is it.
 const definitionEntries = (rule, env, args = null) => entries({ else: rule }, env, args);
 
-// One definition of a function on the argument values `args`: its patterns matched, then its
-// chain. A pattern that cannot be read for a builtin's failure leaves the definition undefined.
-function* functionDefinition(rule, args, ctx) {
-  const starts = matchAll(rule.args ?? [], args, 0, Env.of(ctx))[Symbol.iterator]();
-  for (;;) {
-    let step;
-    try {
-      step = starts.next();
-    } catch (err) {
-      setAside(ctx, err);
-      return;
+// One definition of a function on the argument values `args`, as the [value, branch] pairs
+// singleValue reads: its patterns matched, then its chain. A pattern that cannot be read for
+// a builtin's failure leaves the definition undefined. With `once`, singleValue's early exit
+// when every definition agrees on one ground value, the first pair alone is read.
+function* functionEntries(rule, args, ctx, once) {
+  for (const start of guarded(ctx, matchAll(rule.args ?? [], args, 0, Env.of(ctx)))) {
+    for (const pair of definitionEntries(rule, start, args)) {
+      yield pair;
+      if (once) return;
     }
-    if (step.done) return;
-    for (const [value] of definitionEntries(rule, step.value, args)) yield value;
   }
 }
 
@@ -125,30 +132,35 @@ function* functionDefinition(rule, args, ctx) {
 // is OPA's recursion error rather than the stack's, as the functions leaf counts its own.
 const depths = new WeakMap();
 
-function functionValue(ruleSet, args, ctx) {
-  const depth = (depths.get(ctx) ?? 0) + 1;
-  if (depth > 100) throw regoError(CODES.recursion, `function ${refPathText(ruleSet.path)} is recursive`);
-  depths.set(ctx, depth);
+// `run()` one call deeper in `ctx`, refusing past the depth the functions leaf allows.
+function nested(ruleSet, ctx, run) {
+  const depth = depths.get(ctx) ?? 0;
+  if (depth >= 100) throw regoError(CODES.recursion, `function ${refPathText(ruleSet.path)} is recursive`);
+  depths.set(ctx, depth + 1);
   try {
-    const what = `function ${refPathText(ruleSet.path)} produced conflicting values for the same inputs`;
-    const agreed = agreedValue(ruleSet, what, ctx, (rule) => functionDefinition(rule, args, ctx));
-    return agreed === undefined ? defaultValue(ruleSet, ctx) : agreed;
+    return run();
   } finally {
-    depths.set(ctx, depth - 1);
+    depths.set(ctx, depth);
   }
+}
+
+function functionValue(ruleSet, args, ctx) {
+  const what = `function ${refPathText(ruleSet.path)} produced conflicting values for the same inputs`;
+  const pairsOf = (rule, once) => functionEntries(rule, args, ctx, once);
+  return nested(ruleSet, ctx, () => singleValue(ruleSet, ctx, what, pairsOf));
 }
 
 // The [value, env] pairs of a call of a function some definition of which has a chain: the
 // arguments read left to right, the one agreed value, an output argument matched against it.
 function* functionCall(call, ruleSet, env) {
   const arity = ruleSet.rules[0]?.args?.length ?? ruleSet.default?.args?.length ?? 0;
-  if (call.args.length !== arity && call.args.length !== arity + 1) return;
-  const output = call.args.length === arity + 1 ? call.args[arity] : null;
+  const extra = call.args.length - arity;
+  if (extra !== 0 && extra !== 1) return;
+  const output = extra === 1 ? call.args[arity] : null;
   for (const [args, e] of argumentValues(call.args.slice(0, arity), env, 0, [])) {
     const value = functionValue(ruleSet, args, e.ctx);
     if (value === undefined) continue;
-    if (output === null) yield [value, e];
-    else for (const bound of match(output, value, e)) yield [true, bound];
+    yield* output === null ? [[value, e]] : [...match(output, value, e)].map((bound) => [true, bound]);
   }
 }
 

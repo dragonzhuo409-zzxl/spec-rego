@@ -100,3 +100,13 @@ test('a function branch giving nothing reaches its chain and then its default', 
       && err.message.startsWith('function data.test.f produced conflicting values for the same inputs'),
   );
 });
+
+test('a function conflict names the branch that gave each value, at its own line', () => {
+  const modules = ['package test\nf(a) := 1 if { false }\nelse := 2\nf(a) := 3'];
+  assert.throws(
+    () => run(modules, 'data.test.f(1) = x'),
+    (err) => err.code === 'eval_conflict_error'
+      && err.message === 'function data.test.f produced conflicting values for the same inputs:\n'
+        + '  2 at module-0.rego:3\n  3 at module-0.rego:4',
+  );
+});
