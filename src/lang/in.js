@@ -1,299 +1,130 @@
-// L023-in: Membership: `x in xs` and `k, v in xs` over arrays, objects, sets and other values.
+// L023-in: Membership: `x in xs` and `k, v in xs` over arrays, objects, sets and other values
+// (DESIGN.md "Leaves", claim group G02-membership with L024-some-in). OPA writes both as calls of
+// internal.member_2 / internal.member_3, boolean-valued builtins: over an array the value is among
+// its elements (with a key, at that index), over an object among its values (with a key, under
+// that key), over a set among its members (with a key, the key is the member itself), and over
+// anything else false. An undefined operand makes the call undefined; nothing binds, so an
+// unbound variable here is the safety stage's error, not this leaf's.
 //
+// The head this lands over answers these calls in its evaluation core, before the registry, and
+// its stub registers them as specials, which would also block the query capture of a false
+// `1 in [2]`. So they are registered as plain builtins here and stand in front of the core's
+// answer by intercept, as L013-unify's eq does.
 
-import { afterStages, onStageError } from '../core/compile.js';
-import { CODES, compileErrors } from '../core/errors.js';
-import { evalLiteral, evaluate, intercept, match } from '../core/eval.js';
-import { num } from '../core/number.js';
-import { defineSpecial, defineSyntax } from '../core/registry.js';
-import { copyOf, spelling } from '../core/respell.js';
-import { INFIX } from '../core/syntax.js';
-import { equal, isArray, isObject, isSet } from '../core/value.js';
-import { rewriteChildren, walk } from '../core/ast-walk.js';
-import { checkUnsafe } from '../compiler/modules/safety.js';
-import { SIMPLE_BUILTINS } from '../eval/eval/builtins.js';
-import { makeBuiltinRef } from '../parser/expr.js';
+import { intercept, match } from '../core/eval.js';
+import { evalArgs } from '../eval/eval/builtins.js';
+import { isInteger, toBigInt } from '../core/number.js';
+import { defineBuiltin, defineSyntax } from '../core/registry.js';
+import { equal, holds as holdsValue, isArray, isNumber, isObject, isSet } from '../core/value.js';
 
-// The evaluation core answers these two names inside itself as a stopgap until this leaf lands, and that
-// stopgap leaves an object's pairs and the binding iteration undefined. Retiring the names hands the calls
-SIMPLE_BUILTINS.delete('internal.member_2');
-SIMPLE_BUILTINS.delete('internal.member_3');
-
-function pairsOf(domain) {
-  if (isArray(domain)) return domain.map((value, index) => [num(BigInt(index)), value]);
-  if (isObject(domain)) return domain.entries();
-  if (isSet(domain)) return domain.values().map((value) => [value, value]);
-  return null;
+// The index `key` names in an array of `length` elements, or -1: a number of integer value
+// written with no exponent, as OPA's ast.Value Get reads one (`1.0` and `-0` index, `1e0` does not).
+function arrayIndex(key, length) {
+  if (!isNumber(key) || /[eE]/.test(key.text) || !isInteger(key)) return -1;
+  const index = toBigInt(key);
+  return index === null || index < 0n || index >= BigInt(length) ? -1 : Number(index);
 }
 
-const callOf = (name, args, text) => ({ kind: 'Call', text, fn: makeBuiltinRef(name), args, target: null, infix: 'in' });
+// internal.member_2(x, xs): x among xs's elements, values or members.
+function member2(x, xs) {
+  if (isArray(xs)) return xs.some((element) => equal(element, x));
+  if (isObject(xs)) return xs.entries().some(([, value]) => equal(value, x));
+  if (isSet(xs)) return xs.has(x);
+  return false;
+}
 
-// The `infix` table's `in` entry, called two ways: with the `in` token after the left term (`x in xs`), and
-// with a comma after it where a comma may follow a term (`k, v in xs`); the second answers null, backing
+// internal.member_3(k, v, xs): v at k in xs; a set's key is its member.
+function member3(k, v, xs) {
+  if (isArray(xs)) {
+    const index = arrayIndex(k, xs.length);
+    return index >= 0 && equal(xs[index], v);
+  }
+  if (isObject(xs)) {
+    const value = xs.get(k);
+    return value !== undefined && equal(value, v);
+  }
+  if (isSet(xs)) return equal(k, v) && xs.has(v);
+  return false;
+}
+
+const MEMBERS = {
+  'internal.member_2': { arity: 2, of: ([x, xs]) => member2(x, xs) },
+  'internal.member_3': { arity: 3, of: ([k, v, xs]) => member3(k, v, xs) },
+};
+
+for (const [name, { of }] of Object.entries(MEMBERS)) {
+  defineBuiltin(name, { fn: (args) => of(args) });
+}
+
+// The [boolean, env] pairs of a member call, its output argument matched when it has one.
+function* evalMember(call, env) {
+  const { arity, of } = MEMBERS[call.target.name];
+  if (call.args.length !== arity && call.args.length !== arity + 1) return;
+  const operands = call.args.slice(0, arity);
+  const output = call.args.length > arity ? call.args[arity] : null;
+  for (const [values, e] of evalArgs(operands, env)) {
+    const result = of(values);
+    if (output === null) yield [result, e];
+    else for (const bound of match(output, result, e)) yield [true, bound];
+  }
+}
+
+const isMember = (term) => term.kind === 'Call' && term.target?.kind === 'builtin'
+  && Object.hasOwn(MEMBERS, term.target.name);
+
+intercept('node', 'Call', (call, env, next) => (isMember(call) ? evalMember(call, env) : next()));
+
+intercept('literal', 'Expr', function* memberLiteral(literal, env, next) {
+  if (!isMember(literal.term)) {
+    yield* next();
+    return;
+  }
+  for (const [value, e] of evalMember(literal.term, env)) if (holdsValue(value)) yield e;
+});
+
+// A negated member literal: the core's negation answers nothing for any call, so `not x in xs`
+// is decided here, for member calls alone; every other negated literal is left to its own leaf.
+intercept('literal', 'Not', function* memberNot(literal, env, next) {
+  if (literal.kind !== 'Expr' || !isMember(literal.term)) {
+    yield* next();
+    return;
+  }
+  const inner = evalMember(literal.term, env)[Symbol.iterator]();
+  let holds = false;
+  for (let step = inner.next(); !step.done; step = inner.next()) {
+    if (holdsValue(step.value[0])) holds = true;
+  }
+  if (!holds) yield env;
+});
+
+// A member call node as the parser core builds one: fn a ref of the builtin's name, infix `in`.
+function memberCall(name, args, text) {
+  const fn = { kind: 'Ref', text: name, head: { kind: 'Var', name, text: name }, path: [] };
+  return { kind: 'Call', text, fn, args, target: null, infix: 'in' };
+}
+
+// The infix table's `in` entry, called with the token consumed: `in` itself for `x in xs`, or
+// the comma for `k, v in xs`, where no `in` after the second term answers null and the parser
+// backs out. A comma after a member call is no membership (`(1 in [1], 2 in [2])` is a parse
+// error in OPA), and a chained `in` after the comma form binds left, as the operator does.
 function parseIn(p, left, token) {
-  if (token.value === ',') {
-    const mark = p.mark();
-    const second = p.parseTerm(INFIX.in.power + 1);
-    if (!p.at('in')) {
-      p.reset(mark);
-      return null;
-    }
+  if (token.value === 'in') {
+    const right = p.parseTerm(11);
+    return memberCall('internal.member_2', [left, right], `${left.text} in ${right.text}`);
+  }
+  if (left.kind === 'Call' && left.infix === 'in') return null;
+  const second = p.parseTerm(11);
+  if (!p.at('in')) return null;
+  p.next();
+  const domain = p.parseTerm(11);
+  let term = memberCall('internal.member_3', [left, second, domain],
+    `${left.text}, ${second.text} in ${domain.text}`);
+  while (p.at('in')) {
     p.next();
-    const right = p.parseTerm(INFIX.in.power + 1);
-    let call = callOf('internal.member_3', [left, second, right], `${left.text}, ${second.text} in ${right.text}`);
-    while (p.at('in')) {
-      p.next();
-      const outer = p.parseTerm(INFIX.in.power + 1);
-      call = callOf('internal.member_2', [call, outer], `${call.text} in ${outer.text}`);
-    }
-    return call;
-  }
-  const right = p.parseTerm(INFIX.in.power + 1);
-  return callOf('internal.member_2', [left, right], `${left.text} in ${right.text}`);
-}
-
-defineSyntax('infix', 'in', parseIn);
-
-const PATTERNS = new Set(['Var', 'ArrayTerm', 'ObjectTerm']);
-const COMPOSITES = new Set(['ArrayTerm', 'ObjectTerm', 'SetTerm']);
-
-// The terms inside the pattern `term` to evaluate before it can match, in order: a ref, a call or a set
-// standing where a pattern may not, an object's key among them. OPA lifts each to an assignment of its own
-function dynamicParts(term, out) {
-  const parts = term.kind === 'ObjectTerm' ? term.entries.flat() : term.items ?? [];
-  for (const part of parts) {
-    if (COMPOSITES.has(part.kind)) dynamicParts(part, out);
-    else if (part.kind !== 'Var' && part.kind !== 'Scalar') out.push(part);
-  }
-  return out;
-}
-
-// `term` with each dynamic part replaced by the value `known` holds for it.
-function plugged(term, known) {
-  if (known.has(term)) return { kind: 'Scalar', text: term.text, value: known.get(term) };
-  if (term.kind === 'ArrayTerm' || term.kind === 'SetTerm') {
-    return { ...term, items: term.items.map((item) => plugged(item, known)) };
-  }
-  if (term.kind === 'ObjectTerm') {
-    return { ...term, entries: term.entries.map(([k, v]) => [plugged(k, known), plugged(v, known)]) };
+    const right = p.parseTerm(11);
+    term = memberCall('internal.member_2', [term, right], `${term.text} in ${right.text}`);
   }
   return term;
 }
 
-function* plugParts(term, parts, index, env, known) {
-  if (index === parts.length) {
-    yield [{ pattern: plugged(term, known) }, env];
-    return;
-  }
-  for (const [value, e] of evaluate(parts[index], env)) {
-    known.set(parts[index], value);
-    yield* plugParts(term, parts, index + 1, e, known);
-  }
-}
-
-// One left term readied for matching: a pattern with its dynamic parts evaluated, or the value of a term
-// that is no pattern, each with the env its evaluation bound.
-function* prepared(term, env) {
-  if (PATTERNS.has(term.kind)) yield* plugParts(term, dynamicParts(term, []), 0, env, new Map());
-  else for (const [value, e] of evaluate(term, env)) yield [{ value }, e];
-}
-
-function* emit(value, outputTerm, env) {
-  if (outputTerm === null) yield [value, env];
-  else for (const e of match(outputTerm, value, env)) yield [true, e];
-}
-
-const matchPrepared = (prep, value, env) => (prep.pattern !== undefined
-  ? match(prep.pattern, value, env)
-  : equal(prep.value, value) ? [env] : []);
-
-// Every [holds, env] of a membership over one tuple of operand values: one true per pair the left side
-// matches, or a single false when no pair does, the env keeping what the operands bound.
-function* overPairs(preps, pairs, env, outputTerm) {
-  let any = false;
-  if (pairs !== null) {
-    for (const pair of pairs) {
-      const wanted = preps.length === 2 ? pair : [pair[1]];
-      let envs = [env];
-      for (let i = 0; i < preps.length; i += 1) {
-        envs = envs.flatMap((each) => [...matchPrepared(preps[i], wanted[i], each)]);
-      }
-      for (const matched of envs) {
-        any = true;
-        yield* emit(true, outputTerm, matched);
-      }
-    }
-  }
-  if (!any) yield* emit(false, outputTerm, env);
-}
-
-function* membershipFrom(leftTerms, index, domainTerm, outputTerm, env, preps) {
-  if (index === leftTerms.length) {
-    for (const [domain, e] of evaluate(domainTerm, env)) {
-      yield* overPairs(preps, pairsOf(domain), e, outputTerm);
-    }
-    return;
-  }
-  for (const [prep, e] of prepared(leftTerms[index], env)) {
-    yield* membershipFrom(leftTerms, index + 1, domainTerm, outputTerm, e, [...preps, prep]);
-  }
-}
-
-function membership(name, args, env) {
-  const arity = name === 'internal.member_3' ? 3 : 2;
-  if (args.length !== arity && args.length !== arity + 1) return [];
-  const outputTerm = args.length === arity + 1 ? args[arity] : null;
-  return membershipFrom(args.slice(0, arity - 1), 0, args[arity - 1], outputTerm, env, []);
-}
-
-const special = (name) => function* evaluateMember(call, env) {
-  for (const [holds, e] of membership(name, call.args, env)) if (holds) yield e;
-};
-
-defineSpecial('internal.member_2', special('internal.member_2'));
-defineSpecial('internal.member_3', special('internal.member_3'));
-
-intercept('node', 'Call', (node, env, next) => {
-  const name = node.target?.kind === 'builtin' ? node.target.name : null;
-  if (name !== 'internal.member_2' && name !== 'internal.member_3') return next();
-  return membership(name, node.args, env);
-});
-
-const isMember = (node) => node.kind === 'Call' && node.target?.kind === 'builtin'
-  && (node.target.name === 'internal.member_2' || node.target.name === 'internal.member_3');
-
-function containsMember(term) {
-  let found = false;
-  walk([term], (node) => {
-    if (isMember(node)) found = true;
-    return !found;
-  });
-  return found;
-}
-
-// `not` over a membership: it holds when the membership does not, undefined included, and binds nothing.
-// The core's own negation answers no call at all until the not leaf lands, so a negated literal holding a
-intercept('literal', 'Not', function* negateMember(literal, env, next) {
-  if (literal.kind !== 'Expr' || !containsMember(literal.term)) {
-    yield* next();
-    return;
-  }
-  const inner = evalLiteral({ ...literal, negated: false }, env)[Symbol.iterator]();
-  const holds = !inner.next().done;
-  inner.return?.();
-  if (!holds) yield env;
-});
-
-// A query whose one expression is a ground membership shows its boolean, false included, as OPA's capture
-// rewrite does for a call given no output. The query reader leaves a special call uncaptured, so the call
-function hasVariable(node) {
-  if (Array.isArray(node)) return node.some(hasVariable);
-  if (node === null || typeof node !== 'object' || typeof node.kind !== 'string') return false;
-  if (node.kind === 'Var') return node.name !== 'data' && node.name !== 'input';
-  return Object.entries(node).some(([field, value]) => field !== 'fn' && field !== 'target' && hasVariable(value));
-}
-
-afterStages(({ query }) => {
-  if (query.length !== 1) return;
-  const [literal] = query;
-  if (literal.kind !== 'Expr' || literal.negated || !isMember(literal.term)) return;
-  const arity = literal.term.target.name === 'internal.member_3' ? 3 : 2;
-  if (literal.term.args.length !== arity || hasVariable(literal.term.args)) return;
-  literal.term = {
-    kind: 'Call',
-    text: literal.text,
-    fn: makeBuiltinRef('equal'),
-    args: [literal.term, { kind: 'Scalar', text: 'true', value: true }],
-    target: { kind: 'builtin', name: 'equal' },
-    infix: '==',
-  };
-});
-
-// How a membership is spelled for the compile checks that run before this leaf's construct is known to
-// them (core/respell.js): the safety check reads a call's arguments as needing values, so `x in xs` calls
-const NULL_TERM = { kind: 'Scalar', text: 'null', value: null };
-
-// The pattern `term` holds, as a term of its variables alone; its non-pattern parts go to `required`.
-function skeletonOf(term, required) {
-  if (term.kind === 'Var') return term;
-  if (term.kind === 'ArrayTerm') return { ...term, items: term.items.map((item) => skeletonOf(item, required)) };
-  if (term.kind === 'ObjectTerm') {
-    return {
-      ...term,
-      entries: term.entries.map(([key, value]) => {
-        required.push(key);
-        return [NULL_TERM, skeletonOf(value, required)];
-      }),
-    };
-  }
-  required.push(term);
-  return NULL_TERM;
-}
-
-// The parts of a membership call `args` (already spelled) a check must read: the pattern skeleton of each
-// left term and of an output term, and the terms that need values before the call.
-function memberParts(args, arity) {
-  const required = [];
-  const skeletons = args.slice(0, arity - 1).map((term) => skeletonOf(term, required));
-  if (args.length === arity + 1) skeletons.push(skeletonOf(args[arity], required));
-  return { skeletons, required: [args[arity - 1], ...required] };
-}
-
-const arityOf = (node) => (node.target.name === 'internal.member_3' ? 3 : 2);
-const spelledArgs = (node) => node.args.length === arityOf(node) || node.args.length === arityOf(node) + 1;
-
-// A membership inside `not`, spelled as the array of the terms that must have values.
-function spellNegated(node) {
-  if (isMember(node) && spelledArgs(node)) {
-    const { skeletons, required } = memberParts(node.args.map(spellNegated), arityOf(node));
-    return { kind: 'ArrayTerm', text: node.text, items: [...skeletons, ...required] };
-  }
-  const out = { ...node };
-  rewriteChildren(out, spellNegated);
-  return out;
-}
-
-function spellNode(node, negated) {
-  if (node.kind === 'Expr' && node.negated && containsMember(node.term)) {
-    const withs = node.with.map(({ target, value }) => ({ target, value: spellNode(value, false) }));
-    return { ...node, negated: false, term: spellNegated(node.term), with: withs };
-  }
-  if (isMember(node) && spelledArgs(node)) {
-    const args = node.args.map((arg) => spellNode(arg, negated));
-    if (negated) return { ...node, args };
-    const { skeletons, required } = memberParts(args, arityOf(node));
-    const target = skeletons.length === 1 ? skeletons[0] : { kind: 'ArrayTerm', text: node.text, items: skeletons };
-    const source = required.length === 1 ? required[0] : { kind: 'ArrayTerm', text: node.text, items: required };
-    return {
-      kind: 'Call', text: node.text, fn: makeBuiltinRef('assign'), args: [target, source],
-      target: { kind: 'builtin', name: 'assign' }, infix: ':=',
-    };
-  }
-  const out = { ...node };
-  if (Array.isArray(out.with)) {
-    out.with = out.with.map(({ target, value }) => ({ target, value: spellNode(value, false) }));
-  }
-  rewriteChildren(out, (child) => spellNode(child, negated || node.negated === true));
-  return out;
-}
-
-function spellProgram(program) {
-  program.modules = program.modules.map((mod) => spellNode(mod, false));
-  program.query = program.query.map((literal) => spellNode(literal, false));
-}
-
-spelling(spellProgram);
-
-// When the safety check still refuses a program holding a membership, its error names a variable the
-// membership binds (`x in [1]; y > 1` is refused for `x`, where OPA refuses it for `y`): the refusal of
-onStageError((stage, error, program) => {
-  if (stage !== 'modules' || error?.code !== CODES.unsafeVar || program.tree === null) return false;
-  if (![...program.modules, ...program.query].some((node) => containsMember(node))) return false;
-  const copy = { modules: copyOf(program.modules), query: copyOf(program.query), tree: program.tree };
-  spellProgram(copy);
-  const errors = [];
-  checkUnsafe(copy.modules, copy.tree, copy.query, errors);
-  if (errors.length === 0) return false;
-  throw compileErrors(errors.map(({ code, message }) => (
-    { code, message: message.replace(/^var _\$\d+ /, 'var _ ') })));
-});
+defineSyntax('infix', 'in', parseIn);
