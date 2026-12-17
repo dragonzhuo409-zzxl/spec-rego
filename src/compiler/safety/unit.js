@@ -159,6 +159,45 @@ function evalCallUnit(term, safe, tree) {
   return { outputs, unsafe };
 }
 
+// Variables a membership pattern needs values for: object keys and non-pattern parts.
+// Pattern variables themselves are bound by the membership, as in `some x in xs`.
+function collectPatternReqVars(term, out) {
+  if (!term || typeof term !== 'object') return;
+  if (term.kind === 'Var' || term.kind === 'Scalar') return;
+  if (term.kind === 'ArrayTerm') {
+    for (const item of term.items) collectPatternReqVars(item, out);
+  } else if (term.kind === 'ObjectTerm') {
+    for (const [key, val] of term.entries) {
+      collectShallowVars(key, out);
+      collectPatternReqVars(val, out);
+    }
+  } else {
+    collectShallowVars(term, out);
+  }
+}
+
+// A top-level membership literal binds its left pattern(s) (and output pattern) once the
+// domain and the patterns' dynamic parts are safe; a negated one binds nothing (handled above).
+function evalMemberUnit(term, safe, arity) {
+  const left = term.args.slice(0, arity - 1);
+  const domain = term.args[arity - 1];
+  const output = term.args.length === arity + 1 ? term.args[arity] : null;
+  const patterns = output === null ? left : [...left, output];
+  const outputs = new Set();
+  collectTermRefOutputs([domain, ...patterns], safe, outputs);
+  const req = new Set();
+  collectShallowVars(domain, req);
+  for (const pattern of patterns) collectPatternReqVars(pattern, req);
+  const known = new Set([...safe, ...outputs]);
+  const unsafe = new Set();
+  for (const v of req) if (!known.has(v)) unsafe.add(v);
+  if (unsafe.size === 0) {
+    for (const pattern of patterns) patternOutputs(pattern, outputs);
+    collectTermRefOutputs(patterns, new Set([...safe, ...outputs]), outputs);
+  }
+  return { outputs, unsafe };
+}
+
 function evalExprUnit(unit, safe, tree) {
   const { term, negated } = unit;
   if (negated) {
@@ -169,6 +208,12 @@ function evalExprUnit(unit, safe, tree) {
     return { outputs: new Set(), unsafe };
   }
   if (isBuiltinCall(term, 'assign') && term.args.length === 2) return evalAssignUnit(term, safe);
+  if (isBuiltinCall(term, 'internal.member_2') && (term.args.length === 2 || term.args.length === 3)) {
+    return evalMemberUnit(term, safe, 2);
+  }
+  if (isBuiltinCall(term, 'internal.member_3') && (term.args.length === 3 || term.args.length === 4)) {
+    return evalMemberUnit(term, safe, 3);
+  }
   if (isBuiltinCall(term, 'eq') && term.args.length === 2) {
     const outputs = new Set();
     eqUnitOutputs(term.args, safe, outputs);

@@ -1,14 +1,12 @@
 // L023-in: Membership: `x in xs` and `k, v in xs` over arrays, objects, sets and other values.
-import { afterStages, onStageError } from '../core/compile.js';
-import { CODES, compileErrors } from '../core/errors.js';
+import { afterStages } from '../core/compile.js';
 import { evalLiteral, evaluate, intercept, match } from '../core/eval.js';
 import { isInteger, num } from '../core/number.js';
 import { defineSpecial, defineSyntax } from '../core/registry.js';
-import { copyOf, spelling } from '../core/respell.js';
+import { spelling } from '../core/respell.js';
 import { INFIX } from '../core/syntax.js';
 import { equal, isArray, isNumber, isObject, isSet } from '../core/value.js';
 import { rewriteChildren, walk } from '../core/ast-walk.js';
-import { checkUnsafe } from '../compiler/modules/safety.js';
 import { SIMPLE_BUILTINS } from '../eval/eval/builtins.js';
 import { makeBuiltinRef } from '../parser/expr.js';
 
@@ -285,16 +283,3 @@ function spellProgram(program) {
 
 spelling(spellProgram);
 
-// When the safety check still refuses a program holding a membership, its error names a variable the
-// membership binds (`x in [1]; y > 1` is refused for `x`, where OPA refuses it for `y`): the refusal of
-onStageError((stage, error, program) => {
-  if ((stage !== 'modules' && stage !== 'safety') || error?.code !== CODES.unsafeVar || program.tree === null) return false;
-  if (![...program.modules, ...program.query].some((node) => containsMember(node))) return false;
-  const copy = { modules: copyOf(program.modules), query: copyOf(program.query), tree: program.tree };
-  spellProgram(copy);
-  const errors = [];
-  checkUnsafe(copy.modules, copy.tree, copy.query, errors);
-  if (errors.length === 0) return true;
-  throw compileErrors(errors.map(({ code, message }) => (
-    { code, message: message.replace(/^var _\$\d+ /, 'var _ ') })));
-});
